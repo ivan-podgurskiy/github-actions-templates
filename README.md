@@ -17,6 +17,15 @@
 |----------|-------|----------|
 | `node-ci.yml` | Node.js | Matrix, caching, lint + test |
 | `python-ci.yml` | Python | Matrix, pip caching, pytest |
+| `java-maven-ci.yml` | Java/Maven | Matrix, Maven caching, JDK 11/17 |
+| `elixir-ci.yml` | Elixir | Matrix, PostgreSQL service, mix caching |
+| `docker-build.yml` | Docker | Layer caching, conditional push |
+
+### Automation
+
+| Template | Purpose | Features |
+|----------|---------|----------|
+| `stale-issues.yml` | Issue management | Auto-close stale issues/PRs |
 
 ## Usage
 
