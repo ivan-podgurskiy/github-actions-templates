@@ -21,6 +21,20 @@
 | `elixir-ci.yml` | Elixir | Matrix, PostgreSQL service, mix caching |
 | `docker-build.yml` | Docker | Layer caching, conditional push |
 
+### CD
+
+| Template | Target | Auth |
+|----------|--------|------|
+| `deploy-aws-ecs.yml` | AWS ECS | OIDC |
+| `docker-publish-ghcr.yml` | GitHub Container Registry | GITHUB_TOKEN |
+
+### Security
+
+| Template | Purpose | Features |
+|----------|---------|----------|
+| `codeql-analysis.yml` | Code scanning | Multi-language security analysis |
+| `dependabot.yml` | Dependency updates | Automated PR creation |
+
 ### Automation
 
 | Template | Purpose | Features |
@@ -33,7 +47,12 @@ Each template includes:
 - Minimal required secrets
 - Appropriate caching strategies
 - Matrix builds where applicable
+- OIDC authentication where possible
 - Clear documentation in comments
+
+## Docs
+- [OIDC Cloud Authentication](docs/oidc-cloud-auth.md)
+- [Secrets Management](docs/secrets-management.md)
 
 ## Contributing
 
