@@ -1,0 +1,111 @@
+# Reusable Build and Test workflow
+# Can be called from other workflows with different language configurations
+# Supports Node.js, Python, and Java
+
+name: Build and Test
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: 'Programming language (node, python, java)'
+        required: true
+        type: string
+      version:
+        description: 'Language version (e.g., "18", "3.9", "17")'
+        required: true
+        type: string
+      working-directory:
+        description: 'Working directory for the build'
+        required: false
+        type: string
+        default: '.'
+      upload-artifacts:
+        description: 'Whether to upload build artifacts'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      artifact-name:
+        description: 'Name of uploaded artifact'
+        value: ${{ jobs.build.outputs.artifact-name }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-name: ${{ steps.upload.outputs.artifact-name }}
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Setup Node.js
+      if: inputs.language == 'node'
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ inputs.version }}
+        cache: 'npm'
+        cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+    - name: Setup Python
+      if: inputs.language == 'python'
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ inputs.version }}
+        cache: 'pip'
+        cache-dependency-path: ${{ inputs.working-directory }}/requirements.txt
+
+    - name: Setup Java
+      if: inputs.language == 'java'
+      uses: actions/setup-java@v3
+      with:
+        java-version: ${{ inputs.version }}
+        distribution: 'temurin'
+        cache: 'maven'
+
+    - name: Install Node.js dependencies
+      if: inputs.language == 'node'
+      run: npm ci
+
+    - name: Install Python dependencies
+      if: inputs.language == 'python'
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Build Node.js project
+      if: inputs.language == 'node'
+      run: |
+        npm run lint
+        npm run build
+        npm test
+
+    - name: Test Python project
+      if: inputs.language == 'python'
+      run: |
+        python -m pytest
+
+    - name: Build Java project
+      if: inputs.language == 'java'
+      run: |
+        mvn clean compile test package
+
+    - name: Upload artifacts
+      if: inputs.upload-artifacts
+      id: upload
+      uses: actions/upload-artifact@v3
+      with:
+        name: build-artifacts-${{ inputs.language }}-${{ inputs.version }}
+        path: |
+          ${{ inputs.working-directory }}/dist/
+          ${{ inputs.working-directory }}/target/
+          ${{ inputs.working-directory }}/build/
+        retention-days: 7
