@@ -1,0 +1,104 @@
+# Changelog Generator workflow
+# Automatically generates and updates CHANGELOG.md on releases
+# Uses conventional commits and release tags
+
+name: Generate Changelog
+
+on:
+  release:
+    types: [ published ]
+  workflow_dispatch:
+    inputs:
+      from-tag:
+        description: 'Generate changelog from this tag'
+        required: false
+      to-tag:
+        description: 'Generate changelog to this tag'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Generate changelog
+      id: changelog
+      uses: mikepenz/release-changelog-builder-action@v4
+      with:
+        configuration: |
+          {
+            "categories": [
+              {
+                "title": "## 🚀 Features",
+                "labels": ["feature", "feat"]
+              },
+              {
+                "title": "## 🐛 Bug Fixes",
+                "labels": ["fix", "bugfix"]
+              },
+              {
+                "title": "## 🔧 Maintenance",
+                "labels": ["maintenance", "chore"]
+              },
+              {
+                "title": "## 📝 Documentation",
+                "labels": ["documentation", "docs"]
+              }
+            ],
+            "sort": "ASC",
+            "template": "${{CHANGELOG}}",
+            "pr_template": "- ${{TITLE}} (#${{NUMBER}})",
+            "empty_template": "No changes",
+            "transformers": [
+              {
+                "pattern": "\\[(.*)\\]",
+                "target": "$1"
+              }
+            ]
+          }
+        fromTag: ${{ inputs.from-tag }}
+        toTag: ${{ inputs.to-tag }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Update CHANGELOG.md
+      run: |
+        # Create CHANGELOG.md if it doesn't exist
+        if [ ! -f CHANGELOG.md ]; then
+          echo "# Changelog" > CHANGELOG.md
+          echo "" >> CHANGELOG.md
+        fi
+
+        # Prepare the new entry
+        TAG_NAME="${{ github.event.release.tag_name || inputs.to-tag }}"
+        DATE=$(date +"%Y-%m-%d")
+
+        echo "## [$TAG_NAME] - $DATE" > temp_changelog.md
+        echo "" >> temp_changelog.md
+        echo "${{ steps.changelog.outputs.changelog }}" >> temp_changelog.md
+        echo "" >> temp_changelog.md
+
+        # Combine with existing changelog
+        tail -n +3 CHANGELOG.md >> temp_changelog.md
+
+        # Add header back
+        echo "# Changelog" > CHANGELOG.md
+        echo "" >> CHANGELOG.md
+        cat temp_changelog.md >> CHANGELOG.md
+        rm temp_changelog.md
+
+    - name: Commit updated changelog
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        git add CHANGELOG.md
+        git diff --staged --quiet || git commit -m "docs: update CHANGELOG.md for ${{ github.event.release.tag_name || inputs.to-tag }}"
+        git push
