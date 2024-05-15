@@ -1,0 +1,219 @@
+# Scheduled Backup workflow
+# Automated database and file backups to cloud storage
+# Runs on schedule with rotation and compression
+
+name: Scheduled Backup
+
+on:
+  schedule:
+    - cron: '0 2 * * *'  # Daily at 2 AM UTC
+    - cron: '0 3 * * 0'  # Weekly on Sunday at 3 AM UTC
+  workflow_dispatch:
+    inputs:
+      backup-type:
+        description: 'Type of backup to run'
+        required: true
+        default: 'daily'
+        type: choice
+        options:
+          - daily
+          - weekly
+          - full
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: backup-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  S3_BUCKET: my-app-backups
+  RETENTION_DAYS: 30
+
+jobs:
+  database-backup:
+    runs-on: ubuntu-latest
+    environment: production
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_DB: myapp
+          POSTGRES_USER: backup_user
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials using OIDC
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ secrets.AWS_BACKUP_ROLE }}
+        role-session-name: GitHub-Backup
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Create database backup
+      run: |
+        # Determine backup type and filename
+        BACKUP_TYPE="${{ inputs.backup-type || 'daily' }}"
+        TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+        BACKUP_FILE="db_backup_${BACKUP_TYPE}_${TIMESTAMP}.sql.gz"
+
+        echo "Creating $BACKUP_TYPE database backup: $BACKUP_FILE"
+
+        # Create compressed backup
+        PGPASSWORD="${{ secrets.POSTGRES_PASSWORD }}" pg_dump \
+          -h localhost \
+          -p 5432 \
+          -U backup_user \
+          -d myapp \
+          --no-owner \
+          --no-privileges \
+          --clean \
+          --if-exists \
+          | gzip > "$BACKUP_FILE"
+
+        # Verify backup integrity
+        if [ ! -s "$BACKUP_FILE" ]; then
+          echo "❌ Backup file is empty or does not exist"
+          exit 1
+        fi
+
+        # Test backup integrity
+        gunzip -t "$BACKUP_FILE"
+        echo "✅ Backup created and verified: $(du -h "$BACKUP_FILE" | cut -f1)"
+
+        # Upload to S3
+        aws s3 cp "$BACKUP_FILE" "s3://${{ env.S3_BUCKET }}/database/$BACKUP_FILE" \
+          --storage-class STANDARD_IA \
+          --metadata "backup-type=$BACKUP_TYPE,created-by=github-actions"
+
+        echo "✅ Backup uploaded to S3"
+
+    - name: Clean old backups
+      run: |
+        BACKUP_TYPE="${{ inputs.backup-type || 'daily' }}"
+        RETENTION_DAYS=${{ env.RETENTION_DAYS }}
+
+        # Calculate cutoff date
+        CUTOFF_DATE=$(date -d "$RETENTION_DAYS days ago" +%Y%m%d)
+
+        echo "Cleaning $BACKUP_TYPE backups older than $CUTOFF_DATE"
+
+        # List and delete old backups
+        aws s3 ls "s3://${{ env.S3_BUCKET }}/database/" --recursive | \
+        awk '{print $4}' | \
+        grep "db_backup_${BACKUP_TYPE}_" | \
+        while read backup_file; do
+          # Extract date from filename
+          backup_date=$(echo "$backup_file" | grep -oE '[0-9]{8}' | head -1)
+
+          if [ "$backup_date" -lt "$CUTOFF_DATE" ]; then
+            echo "Deleting old backup: $backup_file"
+            aws s3 rm "s3://${{ env.S3_BUCKET }}/$backup_file"
+          fi
+        done
+
+    - name: Backup monitoring data
+      run: |
+        # Create backup summary
+        BACKUP_TYPE="${{ inputs.backup-type || 'daily' }}"
+
+        cat > backup_summary.json << EOF
+        {
+          "backup_type": "$BACKUP_TYPE",
+          "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+          "workflow_run": "${{ github.run_id }}",
+          "status": "success",
+          "retention_days": ${{ env.RETENTION_DAYS }}
+        }
+        EOF
+
+        # Upload summary
+        aws s3 cp backup_summary.json "s3://${{ env.S3_BUCKET }}/metadata/backup_summary_$(date +%Y%m%d_%H%M%S).json"
+
+  file-backup:
+    runs-on: ubuntu-latest
+    environment: production
+    if: inputs.backup-type == 'weekly' || inputs.backup-type == 'full' || github.event.schedule == '0 3 * * 0'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials using OIDC
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ secrets.AWS_BACKUP_ROLE }}
+        role-session-name: GitHub-FileBackup
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Create application files backup
+      run: |
+        TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+        BACKUP_FILE="files_backup_$TIMESTAMP.tar.gz"
+
+        echo "Creating application files backup: $BACKUP_FILE"
+
+        # Create compressed archive of important files
+        tar -czf "$BACKUP_FILE" \
+          --exclude='.git' \
+          --exclude='node_modules' \
+          --exclude='target' \
+          --exclude='dist' \
+          --exclude='build' \
+          .
+
+        echo "✅ File backup created: $(du -h "$BACKUP_FILE" | cut -f1)"
+
+        # Upload to S3
+        aws s3 cp "$BACKUP_FILE" "s3://${{ env.S3_BUCKET }}/files/$BACKUP_FILE" \
+          --storage-class GLACIER_IR \
+          --metadata "backup-type=files,created-by=github-actions"
+
+        echo "✅ File backup uploaded to S3"
+
+  notify:
+    needs: [database-backup, file-backup]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Notify backup status
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const { data: workflow } = await github.rest.actions.getWorkflowRun({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            run_id: context.runId
+          });
+
+          const status = workflow.conclusion;
+          const backupType = '${{ inputs.backup-type || "scheduled" }}';
+
+          const summary = [
+            `## Backup Summary`,
+            `**Type:** ${backupType}`,
+            `**Status:** ${status}`,
+            `**Database Backup:** ${{ needs.database-backup.result }}`,
+            `**File Backup:** ${{ needs.file-backup.result || 'skipped' }}`,
+            `**Run ID:** ${context.runId}`
+          ].join('\n');
+
+          // Add to job summary
+          core.summary.addRaw(summary).write();
+
+          console.log(summary);

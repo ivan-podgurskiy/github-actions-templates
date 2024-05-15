@@ -1,0 +1,161 @@
+# Version Bump Composite Action
+# Automatically bumps semantic version based on conventional commits
+# Supports custom version schemes and pre-release tags
+
+name: 'Version Bump'
+description: 'Semantic version bumping from commit messages'
+
+inputs:
+  current-version:
+    description: 'Current version (will be detected from package.json if not provided)'
+    required: false
+  version-file:
+    description: 'File containing version (package.json, Cargo.toml, pyproject.toml)'
+    required: false
+    default: 'package.json'
+  pre-release:
+    description: 'Pre-release tag (alpha, beta, rc)'
+    required: false
+  dry-run:
+    description: 'Only calculate new version without making changes'
+    required: false
+    default: 'false'
+
+outputs:
+  old-version:
+    description: 'Previous version'
+    value: ${{ steps.bump.outputs.old-version }}
+  new-version:
+    description: 'New version after bump'
+    value: ${{ steps.bump.outputs.new-version }}
+  version-type:
+    description: 'Type of version bump (major, minor, patch, prerelease)'
+    value: ${{ steps.bump.outputs.version-type }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install semver
+      shell: bash
+      run: npm install -g semver conventional-commits-parser
+
+    - name: Get current version
+      id: current
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.current-version }}" ]; then
+          echo "version=${{ inputs.current-version }}" >> $GITHUB_OUTPUT
+        elif [ -f "${{ inputs.version-file }}" ]; then
+          case "${{ inputs.version-file }}" in
+            package.json)
+              echo "version=$(jq -r .version package.json)" >> $GITHUB_OUTPUT
+              ;;
+            Cargo.toml)
+              echo "version=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')" >> $GITHUB_OUTPUT
+              ;;
+            pyproject.toml)
+              echo "version=$(grep '^version = ' pyproject.toml | head -1 | sed 's/version = "\(.*\)"/\1/')" >> $GITHUB_OUTPUT
+              ;;
+            *)
+              echo "Unsupported version file: ${{ inputs.version-file }}"
+              exit 1
+              ;;
+          esac
+        else
+          echo "version=0.0.0" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Analyze commits
+      id: analyze
+      shell: bash
+      run: |
+        # Get commits since last tag or all commits if no tags
+        if git describe --tags --abbrev=0 >/dev/null 2>&1; then
+          COMMITS=$(git log $(git describe --tags --abbrev=0)..HEAD --pretty=format:"%s")
+        else
+          COMMITS=$(git log --pretty=format:"%s")
+        fi
+
+        echo "Analyzing commits:"
+        echo "$COMMITS"
+
+        # Analyze commit types
+        MAJOR=false
+        MINOR=false
+        PATCH=false
+
+        while IFS= read -r commit; do
+          # Check for breaking changes
+          if echo "$commit" | grep -qE "(BREAKING CHANGE|!:)"; then
+            MAJOR=true
+          # Check for features
+          elif echo "$commit" | grep -qE "^feat(\(.*\))?:"; then
+            MINOR=true
+          # Check for fixes
+          elif echo "$commit" | grep -qE "^fix(\(.*\))?:"; then
+            PATCH=true
+          fi
+        done <<< "$COMMITS"
+
+        # Determine bump type
+        if [ "$MAJOR" = true ]; then
+          echo "bump-type=major" >> $GITHUB_OUTPUT
+        elif [ "$MINOR" = true ]; then
+          echo "bump-type=minor" >> $GITHUB_OUTPUT
+        elif [ "$PATCH" = true ]; then
+          echo "bump-type=patch" >> $GITHUB_OUTPUT
+        else
+          echo "bump-type=none" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Calculate new version
+      id: bump
+      shell: bash
+      run: |
+        OLD_VERSION="${{ steps.current.outputs.version }}"
+        BUMP_TYPE="${{ steps.analyze.outputs.bump-type }}"
+
+        echo "old-version=$OLD_VERSION" >> $GITHUB_OUTPUT
+        echo "version-type=$BUMP_TYPE" >> $GITHUB_OUTPUT
+
+        if [ "$BUMP_TYPE" = "none" ]; then
+          echo "new-version=$OLD_VERSION" >> $GITHUB_OUTPUT
+          echo "No version bump needed"
+          exit 0
+        fi
+
+        if [ -n "${{ inputs.pre-release }}" ]; then
+          NEW_VERSION=$(semver -i pre$BUMP_TYPE --preid ${{ inputs.pre-release }} $OLD_VERSION)
+        else
+          NEW_VERSION=$(semver -i $BUMP_TYPE $OLD_VERSION)
+        fi
+
+        echo "new-version=$NEW_VERSION" >> $GITHUB_OUTPUT
+        echo "Version bump: $OLD_VERSION → $NEW_VERSION ($BUMP_TYPE)"
+
+    - name: Update version file
+      if: steps.analyze.outputs.bump-type != 'none' && inputs.dry-run != 'true'
+      shell: bash
+      run: |
+        NEW_VERSION="${{ steps.bump.outputs.new-version }}"
+
+        case "${{ inputs.version-file }}" in
+          package.json)
+            jq ".version = \"$NEW_VERSION\"" package.json > package.json.tmp
+            mv package.json.tmp package.json
+            ;;
+          Cargo.toml)
+            sed -i.bak "s/^version = \".*\"/version = \"$NEW_VERSION\"/" Cargo.toml
+            rm Cargo.toml.bak
+            ;;
+          pyproject.toml)
+            sed -i.bak "s/^version = \".*\"/version = \"$NEW_VERSION\"/" pyproject.toml
+            rm pyproject.toml.bak
+            ;;
+        esac
+
+        echo "Updated ${{ inputs.version-file }} to version $NEW_VERSION"
+
+branding:
+  icon: 'arrow-up'
+  color: 'green'

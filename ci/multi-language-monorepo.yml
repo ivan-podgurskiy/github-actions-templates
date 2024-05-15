@@ -1,0 +1,240 @@
+# Multi-language Monorepo CI workflow
+# Path-filtered CI that only runs relevant jobs based on changed files
+# Optimized for monorepos with multiple languages and services
+
+name: Monorepo CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.changes.outputs.frontend }}
+      backend: ${{ steps.changes.outputs.backend }}
+      mobile: ${{ steps.changes.outputs.mobile }}
+      docs: ${{ steps.changes.outputs.docs }}
+      shared: ${{ steps.changes.outputs.shared }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Detect changes
+      uses: dorny/paths-filter@v2
+      id: changes
+      with:
+        filters: |
+          frontend:
+            - 'apps/web/**'
+            - 'packages/ui/**'
+            - 'packages/shared/**'
+            - 'package.json'
+            - 'pnpm-lock.yaml'
+          backend:
+            - 'apps/api/**'
+            - 'packages/database/**'
+            - 'packages/shared/**'
+            - 'Cargo.toml'
+            - 'Cargo.lock'
+          mobile:
+            - 'apps/mobile/**'
+            - 'packages/shared/**'
+            - 'package.json'
+            - 'pnpm-lock.yaml'
+          docs:
+            - 'docs/**'
+            - '*.md'
+            - '.github/workflows/docs.yml'
+          shared:
+            - 'packages/shared/**'
+            - '.github/workflows/**'
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.shared == 'true'
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [18, 20]
+
+    defaults:
+      run:
+        working-directory: ./apps/web
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ matrix.node-version }}
+        cache: 'pnpm'
+
+    - name: Install pnpm
+      run: npm install -g pnpm
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Type check
+      run: pnpm type-check
+
+    - name: Lint
+      run: pnpm lint
+
+    - name: Test
+      run: pnpm test
+
+    - name: Build
+      run: pnpm build
+
+    - name: E2E tests
+      if: matrix.node-version == 20
+      run: pnpm e2e
+
+  backend:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.shared == 'true'
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    defaults:
+      run:
+        working-directory: ./apps/api
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Cache Rust dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/bin/
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+    - name: Check formatting
+      run: cargo fmt --all -- --check
+
+    - name: Clippy
+      run: cargo clippy --all-targets -- -D warnings
+
+    - name: Run tests
+      run: cargo test
+      env:
+        DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test
+
+    - name: Build
+      run: cargo build --release
+
+  mobile:
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true' || needs.changes.outputs.shared == 'true'
+    runs-on: macos-latest
+
+    defaults:
+      run:
+        working-directory: ./apps/mobile
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'pnpm'
+
+    - name: Install pnpm
+      run: npm install -g pnpm
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Setup iOS
+      run: |
+        cd ios
+        pod install
+
+    - name: Build iOS
+      run: |
+        npx react-native build-ios --mode Release
+
+    - name: Run tests
+      run: pnpm test
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'npm'
+
+    - name: Install dependencies
+      run: npm ci
+
+    - name: Build documentation
+      run: npm run docs:build
+
+    - name: Check links
+      run: npm run docs:check-links
+
+  summary:
+    if: always()
+    needs: [changes, frontend, backend, mobile, docs]
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Summary
+      run: |
+        echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
+        echo "| Component | Status |" >> $GITHUB_STEP_SUMMARY
+        echo "|-----------|--------|" >> $GITHUB_STEP_SUMMARY
+        echo "| Frontend | ${{ needs.frontend.result || 'skipped' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Backend | ${{ needs.backend.result || 'skipped' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Mobile | ${{ needs.mobile.result || 'skipped' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Docs | ${{ needs.docs.result || 'skipped' }} |" >> $GITHUB_STEP_SUMMARY
